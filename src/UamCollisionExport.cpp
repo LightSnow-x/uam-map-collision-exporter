@@ -1,10 +1,10 @@
-#include "uam/detail/scene_builder.h"
+#include "UamCollisionScene.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <iterator>
-#include <unordered_set>
 
 namespace uam::collision {
 namespace {
@@ -13,7 +13,7 @@ constexpr std::size_t kMaximumGeometryBytes = 384U * 1024U * 1024U;
 constexpr std::size_t kMaximumInstances = 1'000'000;
 constexpr std::size_t kMaximumReportedIssues = 128;
 
-template <class T> T Value(const Property *property, ModelReadStatus &status, T fallback = {}) {
+template <class T> T Value(const Property *property, ReadStatus &status, T fallback = {}) {
     if (!property || !status) {
         return fallback;
     }
@@ -39,7 +39,7 @@ void Record(StaticScene &scene, const std::string &level, std::string component,
     }
 }
 
-std::vector<std::string> PathFilters(const Property *property, ModelReadStatus &status) {
+std::vector<std::string> PathFilters(const Property *property, ReadStatus &status) {
     if (!property || !status) {
         return {};
     }
@@ -47,46 +47,36 @@ std::vector<std::string> PathFilters(const Property *property, ModelReadStatus &
         status.Fail("Invalid world composition path filters");
         return {};
     }
-    std::size_t offset = 0;
-    const auto integer = [&]() {
-        std::int32_t value = 0;
-        if (offset > property->value.size() || property->value.size() - offset < sizeof(value)) {
-            status.Fail("Truncated path filters");
-            return value;
-        }
-        std::memcpy(&value, property->value.data() + offset, sizeof(value));
-        offset += sizeof(value);
-        return value;
-    };
-
-    const auto count = integer();
+    ByteReader reader{property->value, status};
+    const auto count = reader.Read<std::int32_t>();
     if (!status || count < 0 || count > 128) {
         status.Fail("Invalid path filter count");
         return {};
     }
     std::vector<std::string> result;
     for (std::int32_t i = 0; i < count; ++i) {
-        const auto size = integer();
-        if (!status || size < 1 || size > 1024 ||
-            static_cast<std::size_t>(size) > property->value.size() - offset ||
-            property->value[offset + static_cast<std::size_t>(size) - 1] != 0) {
+        const auto size = reader.Read<std::int32_t>();
+        if (size < 1 || size > 1024) {
             status.Fail("Invalid path filter string");
             return {};
         }
-        result.push_back(FoldPath(
-            std::string_view(reinterpret_cast<const char *>(property->value.data() + offset),
-                             static_cast<std::size_t>(size) - 1)));
-        offset += static_cast<std::size_t>(size);
+        const auto bytes = reader.Take(static_cast<std::size_t>(size));
+        if (!status || bytes.back() != 0) {
+            status.Fail("Invalid path filter string");
+            return {};
+        }
+        result.push_back(
+            FoldPath({reinterpret_cast<const char *>(bytes.data()), bytes.size() - 1}));
     }
-    if (offset != property->value.size()) {
+    if (reader.offset != reader.bytes.size()) {
         status.Fail("Unexpected data in path filters");
         return {};
     }
     return result;
 }
 
-std::vector<std::string> SelectLevels(const GamePackage &root, const CookedDirectory &directory,
-                                      ModelReadStatus &status) {
+std::vector<std::string> SelectLevels(const CookedPackage &root, const CookedDirectory &directory,
+                                      ReadStatus &status) {
     const auto prefix = root.Path().substr(0, root.Path().find_last_of('/') + 1);
     auto candidates = directory.Levels(prefix);
     std::vector<std::string> ignored;
@@ -116,34 +106,36 @@ std::vector<std::string> SelectLevels(const GamePackage &root, const CookedDirec
     return candidates;
 }
 
-}
+class SceneBuilder {
+  public:
+    SceneBuilder(CookedDirectory &directory, Region region);
+
+    bool Build(const std::string &mainLevel, bool singleLevel, StaticScene &scene,
+               std::string &error);
+
+  private:
+    struct Mesh {
+        std::shared_ptr<const CollisionMesh> geometry;
+        CollisionResponse response = CollisionResponse::Unknown;
+        std::string error;
+    };
+
+    const Mesh &LoadMesh(const std::string &path);
+    void ReadComponents(const CookedPackage &package, StaticScene &scene);
+    bool ReserveGeometry(const CollisionMesh &geometry);
+
+    CookedDirectory &directory_;
+    Region region_;
+    std::unordered_map<std::string, Mesh> meshes_;
+    std::size_t geometryBytes_ = 0;
+};
 
 SceneBuilder::SceneBuilder(CookedDirectory &directory, Region region)
     : directory_(directory), region_(region) {}
 
-std::optional<GamePackage> SceneBuilder::LoadPackage(const std::string &path, bool level,
-                                                     std::string &error) {
-    std::string headerPath = path + (level ? ".umap" : ".uasset");
-    if (!level && !directory_.Contains(headerPath) && directory_.Contains(path + ".umap")) {
-        headerPath = path + ".umap";
-    }
-    std::vector<std::uint8_t> header;
-    std::vector<std::uint8_t> data;
-    if (!directory_.Read(headerPath, header, error) ||
-        !directory_.Read(path + ".uexp", data, error)) {
-        return std::nullopt;
-    }
-    ModelReadStatus status;
-    auto package = GamePackage::TryLoad(path, std::move(header), std::move(data), status);
-    if (!package) {
-        error = path + ": " + (status.error ? status.error : "Invalid cooked package");
-    }
-    return package;
-}
-
-bool SceneBuilder::ReserveGeometry(const Geometry &geometry) {
-    const auto bytes =
-        geometry.vertices.size() * sizeof(Point) + geometry.indices.size() * sizeof(std::uint32_t);
+bool SceneBuilder::ReserveGeometry(const CollisionMesh &geometry) {
+    const auto bytes = geometry.vertices.size() * sizeof(CollisionVertex) +
+                       geometry.indices.size() * sizeof(std::uint32_t);
     if (bytes > kMaximumGeometryBytes - geometryBytes_) {
         return false;
     }
@@ -160,12 +152,12 @@ const SceneBuilder::Mesh &SceneBuilder::LoadMesh(const std::string &path) {
     }
 
     const auto dot = path.find_last_of('.');
-    const auto package = LoadPackage(path.substr(0, dot), false, mesh.error);
+    const auto package = directory_.ReadPackage(path.substr(0, dot), false, mesh.error);
     if (!package) {
         return mesh;
     }
 
-    ModelReadStatus status;
+    ReadStatus status;
     std::optional<std::size_t> meshIndex;
     for (std::size_t i = 0; i < package->Exports().size() && status; ++i) {
         if (package->ObjectName(package->Exports()[i].type, status) != "StaticMesh" ||
@@ -201,7 +193,7 @@ const SceneBuilder::Mesh &SceneBuilder::LoadMesh(const std::string &path) {
                 status.Fail("Scene geometry exceeds the export limit");
             }
             if (status) {
-                mesh.geometry = std::make_shared<Geometry>(std::move(geometry));
+                mesh.geometry = std::make_shared<CollisionMesh>(std::move(geometry));
             }
         }
     }
@@ -211,13 +203,13 @@ const SceneBuilder::Mesh &SceneBuilder::LoadMesh(const std::string &path) {
     return mesh;
 }
 
-void SceneBuilder::ReadComponents(const GamePackage &package, StaticScene &scene) {
+void SceneBuilder::ReadComponents(const CookedPackage &package, StaticScene &scene) {
     const auto &exports = package.Exports();
     std::vector<std::optional<std::vector<Property>>> properties(exports.size());
-    std::vector<Matrix> transforms(exports.size());
+    std::vector<AffineTransform> transforms(exports.size());
     std::vector<std::uint8_t> transformState(exports.size());
     const std::vector<Property> empty;
-    ModelReadStatus status;
+    ReadStatus status;
     const auto readProperties = [&](std::size_t index) -> const std::vector<Property> & {
         if (!status || index >= exports.size()) {
             status.Fail("Scene property owner is outside the export table");
@@ -234,7 +226,7 @@ void SceneBuilder::ReadComponents(const GamePackage &package, StaticScene &scene
         return *props;
     };
 
-    const auto transform = [&](auto &&self, std::size_t index, unsigned depth) -> Matrix {
+    const auto transform = [&](auto &&self, std::size_t index, unsigned depth) -> AffineTransform {
         if (!status || index >= exports.size() || depth > 64 || transformState[index] == 1) {
             status.Fail("Invalid scene attachment graph");
             return {};
@@ -244,10 +236,10 @@ void SceneBuilder::ReadComponents(const GamePackage &package, StaticScene &scene
         }
         transformState[index] = 1;
         const auto &p = readProperties(index);
-        Matrix matrix =
-            Transform(Value<Point>(FindProperty(p, "RelativeLocation"), status),
-                      Value<Point>(FindProperty(p, "RelativeRotation"), status),
-                      Value<Point>(FindProperty(p, "RelativeScale3D"), status, {1, 1, 1}), status);
+        AffineTransform matrix = Transform(
+            Value<CollisionVertex>(FindProperty(p, "RelativeLocation"), status),
+            Value<CollisionVertex>(FindProperty(p, "RelativeRotation"), status),
+            Value<CollisionVertex>(FindProperty(p, "RelativeScale3D"), status, {1, 1, 1}), status);
         const auto parent = Value<std::int32_t>(FindProperty(p, "AttachParent"), status);
         if (parent && status) {
             if (parent < 0 || Enabled(p, "bAbsoluteLocation") || Enabled(p, "bAbsoluteRotation") ||
@@ -272,7 +264,7 @@ void SceneBuilder::ReadComponents(const GamePackage &package, StaticScene &scene
 
     for (std::size_t i = 0; i < exports.size() && !directory_.Cancelled(); ++i) {
         status = {};
-        std::vector<Instance> instances;
+        std::vector<ScenePlacement> instances;
         std::string error;
         const auto &entry = exports[i];
         const auto build = [&] {
@@ -362,8 +354,8 @@ void SceneBuilder::ReadComponents(const GamePackage &package, StaticScene &scene
                 auto geometry =
                     DecodeLandscapeCollision(package, i, scale, status, determinant < 0);
                 if (status && !geometry.indices.empty()) {
-                    instances.push_back({std::make_shared<Geometry>(std::move(geometry)), world,
-                                         origin({}, InstanceKind::Landscape), drawable});
+                    instances.push_back({std::make_shared<CollisionMesh>(std::move(geometry)),
+                                         world, origin({}, InstanceKind::Landscape), drawable});
                 }
                 return;
             }
@@ -389,8 +381,8 @@ void SceneBuilder::ReadComponents(const GamePackage &package, StaticScene &scene
             auto geometry =
                 DecodeBodyCollision(package, static_cast<std::size_t>(body) - 1, status);
             if (status && !geometry.indices.empty()) {
-                instances.push_back({std::make_shared<Geometry>(std::move(geometry)), placement(),
-                                     origin({}, InstanceKind::Brush), false});
+                instances.push_back({std::make_shared<CollisionMesh>(std::move(geometry)),
+                                     placement(), origin({}, InstanceKind::Brush), false});
             }
         };
 
@@ -426,11 +418,11 @@ void SceneBuilder::ReadComponents(const GamePackage &package, StaticScene &scene
 
 bool SceneBuilder::Build(const std::string &mainLevel, bool singleLevel, StaticScene &scene,
                          std::string &error) {
-    const auto root = LoadPackage(mainLevel, true, error);
+    const auto root = directory_.ReadPackage(mainLevel, true, error);
     if (!root) {
         return false;
     }
-    ModelReadStatus status;
+    ReadStatus status;
     const auto levels =
         singleLevel ? std::vector<std::string>{mainLevel} : SelectLevels(*root, directory_, status);
     if (!status) {
@@ -445,7 +437,7 @@ bool SceneBuilder::Build(const std::string &mainLevel, bool singleLevel, StaticS
         const auto start = scene.instances.size();
         if (level == mainLevel) {
             ReadComponents(*root, scene);
-        } else if (const auto package = LoadPackage(level, true, error)) {
+        } else if (const auto package = directory_.ReadPackage(level, true, error)) {
             ReadComponents(*package, scene);
         } else {
             Record(scene, level, {}, error);
@@ -458,6 +450,62 @@ bool SceneBuilder::Build(const std::string &mainLevel, bool singleLevel, StaticS
     }
     error.clear();
     return true;
+}
+
+}
+
+ExportResult SceneFailure(const CookedDirectory &directory, ExportStatus status,
+                          std::string detail) {
+    if (directory.Cancelled())
+        return {ExportStatus::Cancelled, "Export cancelled", {}, 0, 0, 0};
+    return {status, std::move(detail), {}, 0, 0, 0};
+}
+
+bool ListLevels(const std::filesystem::path &cooked, std::vector<std::string> &levels,
+                std::string &error) try {
+    CookedDirectory directory({});
+    if (!directory.Open(cooked, error))
+        return false;
+    levels = directory.Levels();
+    return true;
+} catch (const std::exception &exception) {
+    error = exception.what();
+    return false;
+}
+
+ExportResult ExportMap(const std::filesystem::path &cooked, std::string_view level,
+                       const std::filesystem::path &output, const ExportOptions &options) try {
+    CookedDirectory directory(options.cancelled);
+    std::error_code status;
+    if (output.empty() || std::filesystem::exists(output, status) || status)
+        return SceneFailure(directory, ExportStatus::OutputError, "Output directory must be new");
+
+    std::string error;
+    if (!directory.Open(cooked, error))
+        return SceneFailure(directory, ExportStatus::InputError, std::move(error));
+    const auto mainLevel = directory.FindLevel(level);
+    if (!mainLevel)
+        return SceneFailure(directory, ExportStatus::InputError,
+                            "Unknown cooked map: " + std::string(level));
+
+    StaticScene scene;
+    {
+        SceneBuilder builder(directory, options.region);
+        if (!builder.Build(*mainLevel, options.singleLevel, scene, error))
+            return SceneFailure(directory, ExportStatus::InputError, std::move(error));
+    }
+
+    if (!directory.CheckUnchanged(error))
+        return SceneFailure(directory, ExportStatus::InputError, std::move(error));
+    if (scene.instances.empty()) {
+        if (scene.skipped)
+            return SceneFailure(directory, ExportStatus::InputError, scene.issues.front().detail);
+        return SceneFailure(directory, ExportStatus::Empty,
+                            "The selected levels have no static collision to export");
+    }
+    return WriteScene(output, *mainLevel, options, scene, directory);
+} catch (const std::exception &exception) {
+    return {ExportStatus::InternalError, exception.what(), {}, 0, 0, 0};
 }
 
 }

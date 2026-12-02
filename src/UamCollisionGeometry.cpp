@@ -1,5 +1,5 @@
-#include "uam/detail/collision_geometry.h"
-#include "uam/detail/offsets.h"
+#include "UamCollisionGeometry.h"
+#include "UamCollisionOffsets.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -7,36 +7,14 @@
 
 namespace uam::collision {
 namespace {
-struct Cursor {
-    Bytes b;
-    ModelReadStatus &status;
-    std::size_t at{};
-    Bytes Take(std::size_t count) {
-        if (!status)
-            return {};
-        if (at > b.size() || count > b.size() - at) {
-            status.Fail("Collision data bounds");
-            at = b.size();
-            return {};
-        }
-        const auto result = b.subspan(at, count);
-        at += count;
-        return result;
-    }
-    template <class T> T Get() {
-        T value{};
-        const auto bytes = Take(sizeof(value));
-        if (status)
-            std::memcpy(&value, bytes.data(), sizeof(value));
-        return value;
-    }
-};
-template <class T> T At(Bytes bytes, ModelReadStatus &status, std::size_t offset = 0) {
-    Cursor r{bytes, status, offset};
-    return r.Get<T>();
+template <class T> T At(Bytes bytes, ReadStatus &status, std::size_t offset = 0) {
+    ByteReader r{bytes, status, offset};
+    return r.Read<T>();
 }
-bool Finite(Point p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); }
-bool Validate(const Geometry &geometry, ModelReadStatus &status) {
+bool Finite(CollisionVertex p) {
+    return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+}
+bool Validate(const CollisionMesh &geometry, ReadStatus &status) {
     if (!status)
         return false;
     if (geometry.vertices.size() > 4000000 || geometry.indices.size() > 24000000 ||
@@ -50,20 +28,27 @@ bool Validate(const Geometry &geometry, ModelReadStatus &status) {
             return status.Fail("Collision index range");
     return true;
 }
-Cursor Native(const GamePackage &package, std::size_t index, ModelReadStatus &status) {
+ByteReader ReadNativePayload(const CookedPackage &package, std::size_t index, ReadStatus &status) {
     const auto data = package.ExportData(index, status);
     std::size_t used{};
     package.Properties(data, status, &used);
-    Cursor r{data, status, used};
-    const auto guid = r.Get<std::uint32_t>();
+    ByteReader r{data, status, used};
+    const auto guid = r.Read<std::uint32_t>();
     if (guid > 1)
         status.Fail("Cooked object GUID");
     if (guid)
         r.Take(16);
     return r;
 }
-bool Append(Geometry &to, const Geometry &from, ModelReadStatus &status,
-            const Matrix &matrix = {}) {
+CollisionVertex TransformVertex(const AffineTransform &t, CollisionVertex p) {
+    const auto &m = t.values;
+    return {m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3],
+            m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7],
+            m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]};
+}
+
+bool Append(CollisionMesh &to, const CollisionMesh &from, ReadStatus &status,
+            const AffineTransform &matrix = {}) {
     if (!status)
         return false;
     if (to.vertices.size() > 4000000 || to.indices.size() > 24000000 ||
@@ -72,33 +57,21 @@ bool Append(Geometry &to, const Geometry &from, ModelReadStatus &status,
         return status.Fail("Collision resource budget");
     const auto base = static_cast<std::uint32_t>(to.vertices.size());
     for (const auto v : from.vertices)
-        to.vertices.push_back(TransformPoint(matrix, v));
+        to.vertices.push_back(TransformVertex(matrix, v));
     for (const auto index : from.indices)
         to.indices.push_back(base + index);
     return true;
 }
-void PrepareSharedStorage(Geometry &geometry) {
-    if (geometry.vertices.empty())
-        return;
-
-    std::vector<Point> vertices;
-    vertices.reserve(geometry.vertices.size() + 1);
-    vertices.assign(geometry.vertices.begin(), geometry.vertices.end());
-    vertices.emplace_back();
-    vertices.pop_back();
-    geometry.vertices.swap(vertices);
-    geometry.indices.shrink_to_fit();
-}
-Geometry Triangle(Bytes data, std::size_t at, ModelReadStatus &status) {
-    Cursor r{data, status, at + 8};
-    const auto version = r.Get<std::uint32_t>();
+CollisionMesh DecodeTriangleMesh(Bytes data, std::size_t at, ReadStatus &status) {
+    ByteReader r{data, status, at + 8};
+    const auto version = r.Read<std::uint32_t>();
     const auto layout = offsets::PhysXTriangleLayoutFor(version);
     if (!status || !layout) {
         status.Fail("Unsupported PhysX triangle format");
         return {};
     }
-    const auto midphase = layout->midphaseId ? r.Get<std::uint32_t>() : 0U,
-               flags = r.Get<std::uint32_t>();
+    const auto midphase = layout->midphaseId ? r.Read<std::uint32_t>() : 0U,
+               flags = r.Read<std::uint32_t>();
     if (!status)
         return {};
     if (midphase > 1 || (flags & ~63U) || ((flags & 12U) == 12U)) {
@@ -107,7 +80,7 @@ Geometry Triangle(Bytes data, std::size_t at, ModelReadStatus &status) {
     }
     if (layout->edgeThreshold)
         r.Take(4);
-    const auto nv = r.Get<std::uint32_t>(), nt = r.Get<std::uint32_t>();
+    const auto nv = r.Read<std::uint32_t>(), nt = r.Read<std::uint32_t>();
     if (!status)
         return {};
     if (nv < 3 || nv > 4000000 || nt > 8000000) {
@@ -119,24 +92,24 @@ Geometry Triangle(Bytes data, std::size_t at, ModelReadStatus &status) {
     const auto indices = r.Take(std::size_t(nt) * 3 * stride);
     if (!status)
         return {};
-    Geometry result;
+    CollisionMesh result;
     result.vertices.resize(nv);
     std::memcpy(result.vertices.data(), vertices.data(), vertices.size());
     result.indices.reserve(std::size_t(nt) * 3);
-    Cursor indexReader{indices, status};
+    ByteReader indexReader{indices, status};
     for (std::size_t i = 0; i < std::size_t(nt) * 3; ++i)
-        result.indices.push_back(stride == 1   ? indexReader.Get<std::uint8_t>()
-                                 : stride == 2 ? indexReader.Get<std::uint16_t>()
-                                               : indexReader.Get<std::uint32_t>());
+        result.indices.push_back(stride == 1   ? indexReader.Read<std::uint8_t>()
+                                 : stride == 2 ? indexReader.Read<std::uint16_t>()
+                                               : indexReader.Read<std::uint32_t>());
     if (flags & 1)
         r.Take(std::size_t(nt) * 2);
     if (flags & 2) {
-        const auto maximum = r.Get<std::uint32_t>();
+        const auto maximum = r.Read<std::uint32_t>();
         r.Take(std::size_t(nt) * (maximum <= 255 ? 1 : maximum <= 65535 ? 2 : 4));
     }
     if (flags & 16)
         r.Take(std::size_t(nt) * 12);
-    const auto tree = r.Get<std::uint32_t>();
+    const auto tree = r.Read<std::uint32_t>();
     if (tree != (midphase ? 0x20345642U : 0x45525452U)) {
         status.Fail("PhysX triangle tree boundary");
         return {};
@@ -145,9 +118,9 @@ Geometry Triangle(Bytes data, std::size_t at, ModelReadStatus &status) {
         return {};
     return result;
 }
-Geometry Convex(Bytes data, std::size_t at, ModelReadStatus &status) {
-    Cursor r{data, status, at + 8};
-    if (!offsets::SupportsPhysXConvexVersion(r.Get<std::uint32_t>())) {
+CollisionMesh DecodeConvexHull(Bytes data, std::size_t at, ReadStatus &status) {
+    ByteReader r{data, status, at + 8};
+    if (!offsets::SupportsPhysXConvexVersion(r.Read<std::uint32_t>())) {
         status.Fail("Unsupported PhysX convex version");
         return {};
     }
@@ -169,8 +142,8 @@ Geometry Convex(Bytes data, std::size_t at, ModelReadStatus &status) {
         status.Fail("Unsupported convex hull header");
         return {};
     }
-    const auto nv = r.Get<std::uint32_t>(), edges = r.Get<std::uint32_t>(),
-               np = r.Get<std::uint32_t>(), ni = r.Get<std::uint32_t>();
+    const auto nv = r.Read<std::uint32_t>(), edges = r.Read<std::uint32_t>(),
+               np = r.Read<std::uint32_t>(), ni = r.Read<std::uint32_t>();
     if (!status)
         return {};
     if (nv < 4 || nv > 255 || np > 255 || ni > 65535 || (edges & 0x7fff) > 4096) {
@@ -183,7 +156,7 @@ Geometry Convex(Bytes data, std::size_t at, ModelReadStatus &status) {
     const auto polygons = r.Take(np * 20), indices = r.Take(ni);
     if (!status)
         return {};
-    Geometry result;
+    CollisionMesh result;
     result.vertices.resize(nv);
     std::memcpy(result.vertices.data(), vertices.data(), vertices.size());
     for (unsigned p = 0; p < np; ++p) {
@@ -201,8 +174,8 @@ Geometry Convex(Bytes data, std::size_t at, ModelReadStatus &status) {
         return {};
     return result;
 }
-Point Vector(const std::vector<Property> &properties, const char *name, ModelReadStatus &status,
-             Point fallback = {}) {
+CollisionVertex Vector(const std::vector<Property> &properties, const char *name,
+                       ReadStatus &status, CollisionVertex fallback = {}) {
     const auto *value = FindProperty(properties, name);
     if (!value)
         return fallback;
@@ -210,21 +183,21 @@ Point Vector(const std::vector<Property> &properties, const char *name, ModelRea
         status.Fail("Collision vector size");
         return {};
     }
-    return At<Point>(value->value, status);
+    return At<CollisionVertex>(value->value, status);
 }
-float Scalar(const std::vector<Property> &properties, const char *name, ModelReadStatus &status,
+float Scalar(const std::vector<Property> &properties, const char *name, ReadStatus &status,
              float fallback = 0) {
     const auto *value = FindProperty(properties, name);
     return value ? At<float>(value->value, status) : fallback;
 }
-Geometry RoundedPrimitive(float radius, float length, ModelReadStatus &status) {
+CollisionMesh RoundedPrimitive(float radius, float length, ReadStatus &status) {
     if (!status)
         return {};
     if (!std::isfinite(radius) || !std::isfinite(length) || radius < 0 || length < 0) {
         status.Fail("Invalid rounded collision dimensions");
         return {};
     }
-    Geometry g;
+    CollisionMesh g;
     if (radius == 0)
         return g;
     constexpr double pi = 3.14159265358979323846;
@@ -267,14 +240,9 @@ Geometry RoundedPrimitive(float radius, float length, ModelReadStatus &status) {
     return g;
 }
 }
-Point TransformPoint(const Matrix &t, Point p) {
-    const auto &m = t.values;
-    return {m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3],
-            m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7],
-            m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]};
-}
-Matrix Multiply(const Matrix &a, const Matrix &b) {
-    Matrix out;
+
+AffineTransform Multiply(const AffineTransform &a, const AffineTransform &b) {
+    AffineTransform out;
     for (unsigned r = 0; r < 3; ++r) {
         for (unsigned c = 0; c < 3; ++c) {
             out.values[r * 4 + c] = 0;
@@ -288,7 +256,8 @@ Matrix Multiply(const Matrix &a, const Matrix &b) {
     return out;
 }
 namespace {
-bool TryQuaternionTransform(std::array<float, 4> q, Point t, Point s, Matrix &output) noexcept {
+bool TryQuaternionTransform(std::array<float, 4> q, CollisionVertex t, CollisionVertex s,
+                            AffineTransform &output) noexcept {
     float n = 0;
     for (const auto v : q)
         n += v * v;
@@ -297,7 +266,7 @@ bool TryQuaternionTransform(std::array<float, 4> q, Point t, Point s, Matrix &ou
     for (auto &v : q)
         v /= std::sqrt(n);
     const auto [x, y, z, w] = q;
-    Matrix m;
+    AffineTransform m;
     m.values = {(1 - 2 * y * y - 2 * z * z) * s.x, (2 * x * y - 2 * z * w) * s.y,
                 (2 * x * z + 2 * y * w) * s.z,     t.x,
                 (2 * x * y + 2 * z * w) * s.x,     (1 - 2 * x * x - 2 * z * z) * s.y,
@@ -312,13 +281,14 @@ bool TryQuaternionTransform(std::array<float, 4> q, Point t, Point s, Matrix &ou
 }
 }
 
-Matrix Transform(Point t, Point r, Point s, ModelReadStatus &status) {
+AffineTransform Transform(CollisionVertex t, CollisionVertex r, CollisionVertex s,
+                          ReadStatus &status) {
     if (!status)
         return {};
     constexpr double k = 3.14159265358979323846 / 360.;
     const auto sp = std::sin(r.x * k), cp = std::cos(r.x * k), sy = std::sin(r.y * k),
                cy = std::cos(r.y * k), sr = std::sin(r.z * k), cr = std::cos(r.z * k);
-    Matrix result;
+    AffineTransform result;
     if (!TryQuaternionTransform(
             {float(cr * sp * sy - sr * cp * cy), float(-cr * sp * cy - sr * cp * sy),
              float(cr * cp * sy - sr * sp * cy), float(cr * cp * cy + sr * sp * sy)},
@@ -326,7 +296,7 @@ Matrix Transform(Point t, Point r, Point s, ModelReadStatus &status) {
         status.Fail("Invalid scene transform");
     return result;
 }
-Geometry DecodeBodyCollision(const GamePackage &p, std::size_t index, ModelReadStatus &status) {
+CollisionMesh DecodeBodyCollision(const CookedPackage &p, std::size_t index, ReadStatus &status) {
     if (!status)
         return {};
     if (index >= p.Exports().size() ||
@@ -334,31 +304,31 @@ Geometry DecodeBodyCollision(const GamePackage &p, std::size_t index, ModelReadS
         status.Fail("Expected collision BodySetup");
         return {};
     }
-    auto r = Native(p, index, status);
+    auto r = ReadNativePayload(p, index, status);
     r.Take(16);
-    const auto cooked = r.Get<std::uint32_t>();
+    const auto cooked = r.Read<std::uint32_t>();
     if (cooked > 1) {
         status.Fail("BodySetup cooked flag");
         return {};
     }
     if (!status)
         return {};
-    Geometry triangles, convex;
+    CollisionMesh triangles, convex;
     if (cooked) {
-        const auto present = r.Get<std::uint32_t>();
+        const auto present = r.Read<std::uint32_t>();
         if (present > 1) {
             status.Fail("BodySetup data flag");
             return {};
         }
-        const auto formats = r.Get<std::uint32_t>();
+        const auto formats = r.Read<std::uint32_t>();
         if (formats > 8) {
             status.Fail("Collision format count");
             return {};
         }
         for (unsigned f = 0; f < formats && status; ++f) {
             const auto format = p.Name(r.Take(8), status);
-            const auto flags = r.Get<std::uint32_t>(), count = r.Get<std::uint32_t>(),
-                       size = r.Get<std::uint32_t>();
+            const auto flags = r.Read<std::uint32_t>(), count = r.Read<std::uint32_t>(),
+                       size = r.Read<std::uint32_t>();
             r.Take(8);
 
             constexpr std::uint32_t singleUse = 1U << 3, inlinePayload = 1U << 6;
@@ -386,11 +356,11 @@ Geometry DecodeBodyCollision(const GamePackage &p, std::size_t index, ModelReadS
             for (std::size_t at = 13; at + 16 <= bytes.size() && status; ++at)
                 if (!std::memcmp(bytes.data() + at, "NXS\1", 4)) {
                     if (!std::memcmp(bytes.data() + at + 4, "MESH", 4)) {
-                        const auto mesh = Triangle(bytes, at, status);
+                        const auto mesh = DecodeTriangleMesh(bytes, at, status);
                         Append(triangles, mesh, status);
                         ++nt;
                     } else if (!std::memcmp(bytes.data() + at + 4, "CVXM", 4)) {
-                        const auto mesh = Convex(bytes, at, status);
+                        const auto mesh = DecodeConvexHull(bytes, at, status);
                         if (nc < convexCount)
                             Append(convex, mesh, status);
                         ++nc;
@@ -407,7 +377,6 @@ Geometry DecodeBodyCollision(const GamePackage &p, std::size_t index, ModelReadS
     if (!status)
         return {};
     if (!triangles.indices.empty()) {
-        PrepareSharedStorage(triangles);
         return triangles;
     }
     const auto properties = p.Properties(p.ExportData(index, status), status);
@@ -449,7 +418,7 @@ Geometry DecodeBodyCollision(const GamePackage &p, std::size_t index, ModelReadS
                 }
                 if (unsigned(x > 0) + unsigned(y > 0) + unsigned(z > 0) < 2)
                     continue;
-                Geometry g;
+                CollisionMesh g;
                 g.vertices = {{-x, -y, -z}, {x, -y, -z}, {x, y, -z}, {-x, y, -z},
                               {-x, -y, z},  {x, -y, z},  {x, y, z},  {-x, y, z}};
                 g.indices = {0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
@@ -463,11 +432,10 @@ Geometry DecodeBodyCollision(const GamePackage &p, std::size_t index, ModelReadS
         }
     if (!Validate(convex, status))
         return {};
-    PrepareSharedStorage(convex);
     return convex;
 }
-std::int32_t StaticMeshBodyReference(const GamePackage &p, std::size_t index,
-                                     ModelReadStatus &status) {
+std::int32_t StaticMeshBodyReference(const CookedPackage &p, std::size_t index,
+                                     ReadStatus &status) {
     if (!status)
         return 0;
     if (index >= p.Exports().size() ||
@@ -475,13 +443,13 @@ std::int32_t StaticMeshBodyReference(const GamePackage &p, std::size_t index,
         status.Fail("Expected StaticMesh export");
         return 0;
     }
-    auto r = Native(p, index, status);
+    auto r = ReadNativePayload(p, index, status);
     r.Take(2);
-    if (r.Get<std::uint32_t>() != 1) {
+    if (r.Read<std::uint32_t>() != 1) {
         status.Fail("StaticMesh is not cooked");
         return 0;
     }
-    const auto body = r.Get<std::int32_t>();
+    const auto body = r.Read<std::int32_t>();
     if (!status)
         return 0;
     if (body > 0 &&
@@ -492,21 +460,21 @@ std::int32_t StaticMeshBodyReference(const GamePackage &p, std::size_t index,
     }
     return body;
 }
-Geometry DecodeLandscapeCollision(const GamePackage &p, std::size_t index, float scale,
-                                  ModelReadStatus &status, bool mirrored) {
+CollisionMesh DecodeLandscapeCollision(const CookedPackage &p, std::size_t index, float scale,
+                                       ReadStatus &status, bool mirrored) {
     if (!status)
         return {};
     if (!std::isfinite(scale) || scale <= 0) {
         status.Fail("Landscape collision scale");
         return {};
     }
-    auto r = Native(p, index, status);
-    if (r.Get<std::uint32_t>() != 1 || r.Get<std::uint32_t>() != 1) {
+    auto r = ReadNativePayload(p, index, status);
+    if (r.Read<std::uint32_t>() != 1 || r.Read<std::uint32_t>() != 1) {
         status.Fail("Landscape cooked bulk layout");
         return {};
     }
-    const auto bytes = r.Take(r.Get<std::uint32_t>());
-    Cursor h{bytes, status};
+    const auto bytes = r.Take(r.Read<std::uint32_t>());
+    ByteReader h{bytes, status};
     const auto magic = h.Take(12);
     if (!status)
         return {};
@@ -514,7 +482,7 @@ Geometry DecodeLandscapeCollision(const GamePackage &p, std::size_t index, float
         status.Fail("PhysX heightfield header");
         return {};
     }
-    const auto rows = h.Get<std::uint32_t>(), cols = h.Get<std::uint32_t>();
+    const auto rows = h.Read<std::uint32_t>(), cols = h.Read<std::uint32_t>();
     if (rows < 2 || cols < 2 || rows > 4096 || cols > 4096 ||
         std::uint64_t(rows) * cols > 4000000) {
         status.Fail("Heightfield dimensions");
@@ -522,12 +490,12 @@ Geometry DecodeLandscapeCollision(const GamePackage &p, std::size_t index, float
     }
     h.Take(20);
     h.Take(2);
-    if (h.Get<std::uint32_t>() != 1) {
+    if (h.Read<std::uint32_t>() != 1) {
         status.Fail("Heightfield sample format");
         return {};
     }
     h.Take(24);
-    if (h.Get<std::uint32_t>() != 4 || h.Get<std::uint32_t>() != rows * cols) {
+    if (h.Read<std::uint32_t>() != 4 || h.Read<std::uint32_t>() != rows * cols) {
         status.Fail("Heightfield sample count");
         return {};
     }
@@ -535,11 +503,11 @@ Geometry DecodeLandscapeCollision(const GamePackage &p, std::size_t index, float
     const auto samples = h.Take(std::size_t(rows) * cols * 4);
     if (!status)
         return {};
-    if (h.at != bytes.size()) {
+    if (h.offset != bytes.size()) {
         status.Fail("Heightfield payload boundary");
         return {};
     }
-    Geometry g;
+    CollisionMesh g;
     g.heightfield = true;
     g.vertices.reserve(std::size_t(rows) * cols);
 
@@ -569,36 +537,35 @@ Geometry DecodeLandscapeCollision(const GamePackage &p, std::size_t index, float
         }
     if (!Validate(g, status))
         return {};
-    PrepareSharedStorage(g);
     return g;
 }
-std::vector<Matrix> DecodeInstanceTransforms(const GamePackage &p, std::size_t index,
-                                             ModelReadStatus &status) {
+std::vector<AffineTransform> DecodeInstanceTransforms(const CookedPackage &p, std::size_t index,
+                                                      ReadStatus &status) {
     if (!status)
         return {};
-    auto r = Native(p, index, status);
-    const auto lods = r.Get<std::uint32_t>();
+    auto r = ReadNativePayload(p, index, status);
+    const auto lods = r.Read<std::uint32_t>();
     if (lods > 16) {
         status.Fail("Instance LOD count");
         return {};
     }
     for (unsigned i = 0; i < lods && status; ++i) {
-        const auto global = r.Get<std::uint8_t>(), local = r.Get<std::uint8_t>();
+        const auto global = r.Read<std::uint8_t>(), local = r.Read<std::uint8_t>();
         if (!(global & 2))
             r.Take(16);
         if (!(local & 1)) {
-            const auto colors = r.Get<std::uint8_t>();
+            const auto colors = r.Read<std::uint8_t>();
             if (colors) {
                 status.Fail("Unsupported instance vertex colors");
                 return {};
             }
         }
     }
-    if (r.Get<std::uint32_t>() != 1 || r.Get<std::uint32_t>() != 64) {
+    if (r.Read<std::uint32_t>() != 1 || r.Read<std::uint32_t>() != 64) {
         status.Fail("Unsupported per-instance matrix layout");
         return {};
     }
-    const auto count = r.Get<std::uint32_t>();
+    const auto count = r.Read<std::uint32_t>();
     if (count > 1000000) {
         status.Fail("Instance count limit");
         return {};
@@ -606,8 +573,8 @@ std::vector<Matrix> DecodeInstanceTransforms(const GamePackage &p, std::size_t i
     const auto bytes = r.Take(std::size_t(count) * 64);
     if (!status)
         return {};
-    Cursor instances{bytes, status};
-    std::vector<Matrix> result;
+    ByteReader instances{bytes, status};
+    std::vector<AffineTransform> result;
     result.reserve(count);
     for (unsigned i = 0; i < count; ++i) {
         const auto block = instances.Take(64);
@@ -623,7 +590,7 @@ std::vector<Matrix> DecodeInstanceTransforms(const GamePackage &p, std::size_t i
             status.Fail("Nonaffine instance matrix");
             return {};
         }
-        Matrix matrix;
+        AffineTransform matrix;
         for (unsigned row = 0; row < 3; ++row)
             for (unsigned col = 0; col < 4; ++col)
                 matrix.values[row * 4 + col] = values[col * 4 + row];
@@ -631,8 +598,8 @@ std::vector<Matrix> DecodeInstanceTransforms(const GamePackage &p, std::size_t i
     }
     return result;
 }
-CollisionResponse ReadWeaponResponse(const GamePackage &p, const std::vector<Property> &props,
-                                     const char *field, ModelReadStatus &status, Region region,
+CollisionResponse ReadWeaponResponse(const CookedPackage &p, const std::vector<Property> &props,
+                                     const char *field, ReadStatus &status, Region region,
                                      CollisionResponse fallback) {
     if (!status)
         return CollisionResponse::Unknown;

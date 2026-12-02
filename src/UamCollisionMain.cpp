@@ -1,5 +1,5 @@
-#include "uam/collision_file.h"
-#include "uam/exporter.h"
+#include "UamCollisionFile.h"
+#include "UamCollisionExport.h"
 
 #include <csignal>
 #include <exception>

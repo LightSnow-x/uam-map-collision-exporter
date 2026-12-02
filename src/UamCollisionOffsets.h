@@ -1,5 +1,5 @@
 #pragma once
-#include "uam/exporter.h"
+#include "UamCollisionExport.h"
 #include <cstdint>
 #include <optional>
 #include <string_view>
